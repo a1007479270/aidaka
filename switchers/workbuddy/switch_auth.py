@@ -65,11 +65,83 @@ import subprocess
 # 脚本目录跟随自身: 只要 switch_auth.py 与 workbuddy_auth_backup/ 放在一起,
 # 移动到任意目录 / 电脑都能运行 (不再硬编码具体路径)
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-AUTH_FILE = os.path.join(
+
+# 登录态目录: 5.13+ 客户端把登录态从 legacy 目录迁到 ~/.workbuddy/auth/
+# (asar 里 resolveLegacyAuthStorageDirectory -> resolveAuthStorageDirectory + .migrated
+#  标记)。切换必须写客户端实际在用的目录, 且新旧目录同步写, 否则"切了没变"。
+_LEGACY_AUTH_DIR = os.path.join(
     os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local"),
-    "CodeBuddyExtension", "Data", "Public", "auth", "workbuddy-desktop.info"
-)
-AUTH_DIR = os.path.dirname(AUTH_FILE)
+    "CodeBuddyExtension", "Data", "Public", "auth")
+_NEW_AUTH_DIR = os.path.join(os.path.expanduser("~"), ".workbuddy", "auth")
+
+
+def auth_dirs():
+    """所有存在的登录态目录 (新目录优先)"""
+    out, seen = [], set()
+    for d in (os.environ.get("WORKBUDDY_AUTH_DIR", ""), _NEW_AUTH_DIR, _LEGACY_AUTH_DIR):
+        if not d:
+            continue
+        n = os.path.normcase(os.path.abspath(d))
+        if n not in seen and os.path.isdir(d):
+            seen.add(n)
+            out.append(d)
+    return out
+
+
+def _info_mtime(d):
+    try:
+        return os.path.getmtime(os.path.join(d, "workbuddy-desktop.info"))
+    except OSError:
+        return 0
+
+
+def resolve_auth_dir():
+    """客户端实际在用的登录态目录 (新目录存在且活跃时优先)"""
+    forced = (os.environ.get("WORKBUDDY_AUTH_DIR") or "").strip().strip('"')
+    if forced and os.path.isdir(forced):
+        return forced
+    dirs = auth_dirs()
+    if not dirs:
+        return _LEGACY_AUTH_DIR
+    new_keys = {os.path.normcase(os.path.abspath(d)) for d in dirs}
+    if os.path.normcase(os.path.abspath(_NEW_AUTH_DIR)) in new_keys:
+        marker = os.path.join(_NEW_AUTH_DIR, "workbuddy-desktop.info.migrated")
+        has_info = os.path.isfile(os.path.join(_NEW_AUTH_DIR, "workbuddy-desktop.info"))
+        if (has_info or os.path.isfile(marker)
+                or _info_mtime(_NEW_AUTH_DIR) >= _info_mtime(_LEGACY_AUTH_DIR)):
+            return _NEW_AUTH_DIR
+    return dirs[0]
+
+
+AUTH_DIR = resolve_auth_dir()
+AUTH_FILE = os.path.join(AUTH_DIR, "workbuddy-desktop.info")
+AUTH_DIRS = auth_dirs()   # 全部工作目录, 还原时同步写
+
+
+def write_auth_file(src_path):
+    """把登录态文件字节写入所有活跃 auth 目录, 返回写入数量"""
+    try:
+        with open(src_path, "rb") as f:
+            data = f.read()
+    except OSError:
+        return 0
+    targets, seen, n = [], set(), 0
+    for d in [AUTH_DIR] + AUTH_DIRS:
+        p = os.path.join(d, "workbuddy-desktop.info")
+        k = os.path.normcase(os.path.abspath(p))
+        if k in seen:
+            continue
+        seen.add(k)
+        try:
+            os.makedirs(d, exist_ok=True)
+            with open(p, "wb") as f:
+                f.write(data)
+            n += 1
+        except OSError:
+            pass
+    return n
+
+
 BACKUP_DIR = os.path.join(BASE_DIR, "workbuddy_auth_backup")
 # 上次取到的账号行缓存（明文 token，已被 .gitignore 挡住）
 CACHE_FILE = os.path.join(BASE_DIR, "accounts.txt")
@@ -737,9 +809,9 @@ def restore_and_show(sel, keys):
     # 切换前先自动备份当前状态（防丢号）
     if os.path.isfile(AUTH_FILE):
         backup_current(keys)
-    shutil.copyfile(sel, AUTH_FILE)
+    n = write_auth_file(sel)   # 新/旧 auth 目录同步写
     print()
-    print("=== 已还原: %s -> 桌面端 ===" % os.path.basename(sel))
+    print("=== 已还原: %s -> 桌面端 (%d 个登录位置) ===" % (os.path.basename(sel), n))
     info = load_info(AUTH_FILE)
     if info:
         print("还原后 uid=%s  昵称=%s" % (uid_of(info, keys) or "?", acc(info, "nickname", keys)))
@@ -756,6 +828,8 @@ def diag():
     keys, note = resolve_keys()
     exe = _KEY_STATE.get("client") or find_client_exe()
     print("=== 环境自检 ===")
+    print("  登录目录 : %s" % AUTH_DIR)
+    print("  所有目录 : %s" % ", ".join(AUTH_DIRS) if AUTH_DIRS else "(none)")
     print("  登录文件 : %s %s" % (AUTH_FILE, "(存在)" if os.path.isfile(AUTH_FILE) else "(不存在)"))
     print("  客户端   : %s" % (exe or "(未找到)"))
     print("  密钥来源 : %s" % (note or "-"))

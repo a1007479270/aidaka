@@ -307,35 +307,41 @@ _SECRET_RE = re.compile(r"^[A-Za-z0-9+/]{43}=$")
 _KEY_STATE = {"keys": None, "note": "", "client": None}
 
 
-def find_client_exe():
-    """定位客户端可执行文件：环境变量 → 常见路径 → 卸载注册表项"""
-    for var in ("WORKBUDDY_CLIENT_EXE", "WORKBUDDY_ELECTRON_BIN"):
+_NOT_MAIN_EXE = ("update", "updater", "repair", "uninstall", "setup", "share",
+                 "service", "crash", "handler", "supervisor", "sdk")
+
+
+def _version_key(name):
+    """版本目录排序：数字段按数值比 (5.13.2 > 5.9.9)"""
+    parts = re.split(r"(\d+)", name)
+    return tuple((1, int(p)) if p.isdigit() else (0, p.lower()) for p in parts if p)
+
+
+def _install_roots():
+    """安装根目录：环境变量 → 注册表卸载项 → 常见路径 → 所有盘符（不写死盘符）"""
+    roots, seen = [], set()
+
+    def add(p):
+        if p and os.path.isdir(p):
+            n = os.path.normcase(os.path.abspath(p))
+            if n not in seen:
+                seen.add(n)
+                roots.append(p)
+
+    for var in ("WORKBUDDY_INSTALL_ROOT", "WORKBUDDY_CLIENT_EXE"):
         p = (os.environ.get(var) or "").strip().strip('"')
-        if p and os.path.isfile(p):
-            return p
-
-    local = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local")
-    cands = [os.path.join(local, "Programs", "WorkBuddy", "WorkBuddy.exe")]
-    for drive in "CDEFGHI":
-        cands.append(os.path.join(drive + ":" + os.sep, "Program Files", "WorkBuddy", "WorkBuddy.exe"))
-    if sys.platform == "darwin":
-        cands.append("/Applications/WorkBuddy.app/Contents/MacOS/Electron")
-    for c in cands:
-        if os.path.isfile(c):
-            return c
-
+        if p:
+            add(p if os.path.isdir(p) else os.path.dirname(p))
     if os.name == "nt":
         try:
             import winreg
-            roots = [
+            for hive, path in (
                 (winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Uninstall"),
                 (winreg.HKEY_LOCAL_MACHINE, r"Software\Microsoft\Windows\CurrentVersion\Uninstall"),
-                (winreg.HKEY_LOCAL_MACHINE,
-                 r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
-            ]
-            for root, path in roots:
+                (winreg.HKEY_LOCAL_MACHINE, r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
+            ):
                 try:
-                    parent = winreg.OpenKey(root, path)
+                    parent = winreg.OpenKey(hive, path)
                 except OSError:
                     continue
                 with parent:
@@ -346,28 +352,84 @@ def find_client_exe():
                             continue
                         with sub:
                             try:
-                                name = str(winreg.QueryValueEx(sub, "DisplayName")[0])
+                                disp = str(winreg.QueryValueEx(sub, "DisplayName")[0])
                             except OSError:
                                 continue
-                            if "workbuddy" not in name.lower():
+                            if "workbuddy" not in disp.lower():
                                 continue
                             for field in ("InstallLocation", "DisplayIcon"):
                                 try:
-                                    val = str(winreg.QueryValueEx(sub, field)[0])
+                                    val = str(winreg.QueryValueEx(sub, field)[0]).strip('"').split(",")[0]
                                 except OSError:
                                     continue
-                                val = val.strip('"').split(",")[0]
-                                exe = val if val.lower().endswith(".exe") else os.path.join(val, "WorkBuddy.exe")
-                                if os.path.isfile(exe):
-                                    return exe
+                                add(val if os.path.isdir(val) else os.path.dirname(val))
         except Exception:
             pass
-    return None
+    local = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local")
+    add(os.path.join(local, "Programs", "WorkBuddy"))
+    if os.name == "nt":
+        import string
+        for ch in string.ascii_uppercase:
+            add(os.path.join(ch + ":", os.sep, "Program Files", "WorkBuddy"))
+    return roots
 
 
-def key_from_client(exe=None, timeout=20):
-    """让客户端的原生绑定交出 atRestSecretKey；失败返回 None"""
-    exe = exe or find_client_exe()
+def client_exe_candidates():
+    """所有可能的客户端主程序路径（去重、按可信度排序），不写死版本/进程名。
+
+    优先级：环境变量 → 各安装根 versions/*/ 下的 exe（版本倒序）→ 安装根新旧主程序名。
+    之后由 key_from_client() 逐个试绑定，谁交得出密钥就用谁。
+    """
+    out, seen = [], set()
+
+    def add(p):
+        if p and os.path.isfile(p):
+            n = os.path.normcase(os.path.abspath(p))
+            low = os.path.basename(n)
+            if n in seen or any(x in low for x in _NOT_MAIN_EXE):
+                return
+            seen.add(n)
+            out.append(p)
+
+    for var in ("WORKBUDDY_CLIENT_EXE", "WORKBUDDY_ELECTRON_BIN"):
+        add((os.environ.get(var) or "").strip().strip('"'))
+    for root in _install_roots():
+        vdir = os.path.join(root, "versions")
+        if os.path.isdir(vdir):
+            try:
+                vers = sorted((v for v in os.listdir(vdir)
+                               if os.path.isdir(os.path.join(vdir, v))),
+                              key=_version_key, reverse=True)
+            except OSError:
+                vers = []
+            for ver in vers:
+                d = os.path.join(vdir, ver)
+                try:
+                    exes = sorted(e for e in os.listdir(d)
+                                  if e.lower().endswith(".exe") and "workbuddy" in e.lower())
+                except OSError:
+                    exes = []
+                exes.sort(key=lambda e: (0 if "app" in e.lower() else 1, e.lower()))
+                for e in exes:
+                    add(os.path.join(d, e))
+        for name in ("WorkBuddy-app.exe", "WorkBuddy.exe", "Electron.exe"):
+            add(os.path.join(root, name))
+    if sys.platform == "darwin":
+        add("/Applications/WorkBuddy.app/Contents/MacOS/Electron")
+    return out
+
+
+def find_client_exe():
+    """兼容旧调用：返回优先级最高的候选（实际取密钥请用 key_from_client）"""
+    c = client_exe_candidates()
+    return c[0] if c else None
+
+
+_CLIENT_EXE_CACHE = None
+
+
+def _key_from_one_exe(exe, timeout):
+    """对单个 exe 试一次原生绑定，拿不到就返回 None"""
     if not exe or not os.path.isfile(exe):
         return None
     env = dict(os.environ)
@@ -383,6 +445,28 @@ def key_from_client(exe=None, timeout=20):
     return out if _SECRET_RE.match(out) else None
 
 
+def key_from_client(exe=None, timeout=8):
+    """让客户端原生绑定交出 atRestSecretKey。
+
+    exe=None 时自动按 client_exe_candidates() 逐个尝试 —— 不关心版本、进程名、
+    装在哪块盘：谁带 electron_browser_workbuddy_storage 绑定就用谁，因此新老
+    版本、启动壳/真主程序、未来改名都能自动适配。成功的 exe 会缓存，下次先试。
+    """
+    global _CLIENT_EXE_CACHE
+    if exe:
+        return _key_from_one_exe(exe, timeout)
+    cands = client_exe_candidates()
+    if _CLIENT_EXE_CACHE:
+        nc = os.path.normcase(_CLIENT_EXE_CACHE)
+        cands = [_CLIENT_EXE_CACHE] + [c for c in cands if os.path.normcase(c) != nc]
+    for c in cands:
+        got = _key_from_one_exe(c, timeout)
+        if got:
+            _CLIENT_EXE_CACHE = c
+            return got
+    return None
+
+
 def resolve_keys(no_decrypt=False):
     """返回 ([(key, keyId), ...], 说明文字)"""
     if no_decrypt:
@@ -395,15 +479,16 @@ def resolve_keys(no_decrypt=False):
     if env_key:
         sources, note = [env_key], "环境变量 WORKBUDDY_ATREST_KEY"
     else:
-        exe = find_client_exe()
+        secret = key_from_client()   # 自动发现、逐个试绑定，兼容新老版本
+        exe = _CLIENT_EXE_CACHE
         _KEY_STATE["client"] = exe
-        secret = key_from_client(exe) if exe else None
         if secret:
-            sources, note = [secret], "客户端原生绑定（%s）" % os.path.basename(exe)
+            sources, note = [secret], "客户端原生绑定（%s）" % (
+                os.path.basename(exe) if exe else "自动发现")
         else:
             sources = []
             note = ("未找到 WorkBuddy 客户端（可用 WORKBUDDY_CLIENT_EXE 指定路径）"
-                    if not exe else "客户端在，但取不到密钥（版本可能已变）")
+                    if not client_exe_candidates() else "客户端在，但取不到密钥（版本可能已变）")
 
     for s in sources:
         try:

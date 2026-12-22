@@ -343,15 +343,25 @@ def do_extract(profile_dir=None):
         print("[1/3] 读取加密密钥 (Local State + DPAPI)...")
         aes_key = _load_aes_key(user_data)
         print("[2/3] 解密 Cookie 库...")
-        cookies, locked = {}, []
-        # Extension Cookies 先试: ima 的登录态优先落在这里, 且它不被浏览器进程锁
+        cookies, locked, sources = {}, [], []
+        # 多个 Cookie 库都可能存登录态。按文件更新时间合并(新的覆盖旧的),
+        # 而不是固定"Extension 优先": Extension Cookies 常常停留在旧登录态,
+        # 真正在用的 Network\Cookies 被 ima 独占时会读不到, 必须显式告警。
         for rel in ("Default/Extension Cookies", "Default/Network/Cookies", "Default/Cookies"):
-            found, skipped = _read_cookies(os.path.join(user_data, *rel.split("/")), aes_key)
+            db_path = os.path.join(user_data, *rel.split("/"))
+            found, skipped = _read_cookies(db_path, aes_key)
             if found:
-                cookies.update(found)
-                print("      %s -> 找到 %d 个字段" % (rel, len(found)))
+                mtime = os.path.getmtime(db_path) if os.path.exists(db_path) else 0
+                sources.append((mtime, rel, found))
+                print("      %s -> 找到 %d 个字段 (更新于 %s)" % (
+                    rel, len(found),
+                    datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M:%S")))
             elif skipped:
                 locked.append(rel)
+        for _, _, found in sorted(sources):   # 旧 -> 新, 新库覆盖旧库
+            cookies.update(found)
+        if locked:
+            print("      [警告] 以下 Cookie 库被 ima 独占锁住、读不到: %s" % ", ".join(locked))
     except (OSError, ValueError, FileNotFoundError) as exc:
         print("[错误] %s" % exc)
         return False
@@ -379,6 +389,13 @@ def do_extract(profile_dir=None):
     if not cred["refresh_token"]:
         print("[错误] 缺少 IMA-REFRESH-TOKEN, 无法长期签到。")
         return False
+    # 新旧 token 完全相同 = 读到的是未更新的旧登录态, 提取等于白做。
+    # 明确告警, 避免"提示成功、签到仍报过期"的误导。
+    old_cred = _read_cred() or {}
+    if old_cred.get("refresh_token") == cred["refresh_token"]:
+        print("[警告] 提取到的 refresh_token 与现有凭证完全相同 —— 读到的仍是旧登录态。")
+        print("        请先确认 ima 已登录且可用(必要时重新扫码), 然后【完全退出 ima(含托盘)】, ")
+        print("        再重新运行 extract。ima 运行时新库 Network\\Cookies 被独占, 只能读到旧库。")
     with open(CRED_FILE, "w", encoding="utf-8") as fp:
         json.dump(cred, fp, ensure_ascii=False, indent=2)
     print("[完成] 凭证已写入: %s" % CRED_FILE)
